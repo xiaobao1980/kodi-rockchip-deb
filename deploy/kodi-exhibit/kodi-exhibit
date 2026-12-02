@@ -1,0 +1,98 @@
+#!/bin/bash
+# kodi-exhibit — 展厅静默模式控制命令
+# 基于 Estuary 的极简展厅皮肤 skin.exhibit：默认 Estuary 正常界面，enter 后纯画面/黑屏待机，远程推片。
+# 用法:
+#   kodi-exhibit enter                 进入展厅静默态（切 skin.exhibit，黑屏待机，等待远程推片）
+#   kodi-exhibit reset                 恢复初始态（切回 skin.estuary 正常界面）
+#   kodi-exhibit play <文件路径|URL>    远程推片播放（JSONRPC Player.Open）
+#   kodi-exhibit stop                  停止播放回到黑屏待机
+#   kodi-exhibit status                查看当前皮肤/播放状态
+
+set -u
+CFG=/root/.kodi/userdata/guisettings.xml
+DB=/root/.kodi/userdata/Database/Addons33.db
+RPC=http://127.0.0.1:8080/jsonrpc
+KODI_BIN=/usr/local/bin/kodi
+ESTUARY=skin.estuary
+EXHIBIT=skin.exhibit
+LOG=/tmp/kodi_session.log
+
+rpc() {
+  # $1 = JSON string
+  python3 - "$1" <<'PY'
+import urllib.request, json, sys
+try:
+    req = urllib.request.Request("http://127.0.0.1:8080/jsonrpc",
+        data=sys.argv[1].encode(), headers={"Content-Type": "application/json"})
+    print(urllib.request.urlopen(req, timeout=10).read().decode())
+except Exception as e:
+    print('{"error":"' + str(e) + '"}')
+PY
+}
+
+kodi_stop() {
+  pkill -9 -x kodi-gbm 2>/dev/null
+  pkill -9 -x kodi 2>/dev/null
+  sleep 3
+}
+
+kodi_start() {
+  setsid env LD_LIBRARY_PATH=/usr/local/lib:/usr/local/lib64 HOME=/root \
+    "$KODI_BIN" --standalone --windowing=gbm --audio-backend=alsa --logging=console \
+    </dev/null >"$LOG" 2>&1 &
+  echo "Kodi 启动中 pid=$!"
+}
+
+set_skin() {
+  local skin="$1"
+  # 必须先停 Kodi 再改配置（否则 Kodi 退出时把内存旧值写回覆盖）
+  kodi_stop
+  sed -i "s|<setting id=\"lookandfeel.skin\"[^>]*>[^<]*</setting>|<setting id=\"lookandfeel.skin\">${skin}</setting>|" "$CFG"
+  # 确保皮肤 addon 处于 enabled（新扫描的 addon 默认 enabled=0，否则加载失败）
+  python3 - "$DB" "$skin" <<'PY'
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+c.execute("update installed set enabled=1 where addonID=?", (sys.argv[2],))
+c.commit()
+PY
+  kodi_start
+  sleep 14
+  echo "当前皮肤: $skin"
+}
+
+cmd="${1:-status}"
+case "$cmd" in
+  enter)
+    echo "==> 进入展厅静默态（skin.exhibit）"
+    set_skin "$EXHIBIT"
+    echo "==> 展厅态就绪：黑屏待机，等待远程推片（kodi-exhibit play <文件>）"
+    ;;
+  reset)
+    echo "==> 恢复初始态（skin.estuary 正常界面）"
+    set_skin "$ESTUARY"
+    echo "==> 已恢复默认 Estuary 界面"
+    ;;
+  play)
+    shift
+    [ $# -ge 1 ] || { echo "用法: kodi-exhibit play <文件路径|URL>"; exit 1; }
+    file="$1"
+    echo "==> 远程推片: $file"
+    rpc "{\"jsonrpc\":\"2.0\",\"method\":\"Player.Open\",\"params\":{\"item\":{\"file\":\"$file\"}},\"id\":1}"
+    ;;
+  stop)
+    echo "==> 停止播放，回黑屏待机"
+    rpc '{"jsonrpc":"2.0","method":"Player.Stop","params":{"playerid":1},"id":1}'
+    ;;
+  status)
+    echo "=== 当前皮肤 ==="
+    rpc '{"jsonrpc":"2.0","method":"Settings.GetSettingValue","params":{"setting":"lookandfeel.skin"},"id":1}'
+    echo "=== 播放状态 ==="
+    rpc '{"jsonrpc":"2.0","method":"Player.GetActivePlayers","id":2}'
+    echo "=== 进程 ==="
+    ps -eo pid,etime,comm | grep -i kodi
+    ;;
+  *)
+    echo "用法: kodi-exhibit {enter|reset|play <文件>|stop|status}"
+    exit 1
+    ;;
+esac

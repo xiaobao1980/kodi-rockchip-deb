@@ -1,3 +1,5 @@
 .idea
 out
 deploy/docker-compose/*/.env
+.DS_Store
+.workbuddy/
