@@ -1,0 +1,98 @@
+From: Kodi exhibit fix <local@rockchip>
+Subject: [PATCH] avcodec/rkmppdec: drain pending frames before reset/close
+
+Rockchip MPP keeps decoded frames in an internal slot pool. When the
+decoder is reset (flush) or destroyed (close) while frames are still
+queued with has_frame/on_used set, mpp_buf_slot's clear_slots_impl()
+hits:
+
+  mpp_buf_slot: Assertion !slot->status.on_used failed at clear_slots_impl:781
+  mpp_buf_slot: Assertion slot->status.has_frame failed at mpp_buf_slot_get_prop:1302
+
+and aborts the whole process. Reproducible on RK3588 with AV1 hardware
+decoding: on stop/seek Kodi's destructor calls
+avcodec_free_context() -> rkmpp_decode_close() -> mpp_reset() with
+~150 decoded-but-not-retrieved frames still in the slot pool.
+
+Cameron Gutman's 2019 fix (ffmpeg-devel 242945) addressed the same class
+of assertion by making sure frames are drained before the session is
+cleaned up. Current code already drains on normal EOS
+(rkmpp_send_eos + rkmpp_get_frame in receive_frame), but the flush and
+close paths reset MPP directly without draining first.
+
+Add a helper that pulls pending (already decoded) frames out of MPP with
+a non-blocking timeout before reset/close, deinit'ing each one so its
+slot is returned. No EOS is submitted: rkmpp_send_eos() busy-loops on a
+full input queue, unsafe from close/flush. On a clean decoder the first
+decode_get_frame returns EAGAIN immediately and the loop exits. A forward
+declaration is added because rkmpp_decode_close() precedes the definition.
+
+---
+ libavcodec/rkmppdec.c | 34 +++++++++++++++++++++++++++++++++++
+ 1 file changed, 34 insertions(+)
+
+diff --git a/libavcodec/rkmppdec.c b/libavcodec/rkmppdec.c
+--- a/libavcodec/rkmppdec.c
++++ b/libavcodec/rkmppdec.c
+@@ -112,6 +112,8 @@
+ 
+     return (*stride > 0) ? 0 : AVERROR(EINVAL);
+ }
++
++static av_cold void rkmpp_drain_before_reset(AVCodecContext *avctx);
+ 
+ static void read_soc_name(AVCodecContext *avctx, char *name, int size)
+ {
+@@ -154,6 +156,7 @@
+     r->use_rfbc = 0;
+ 
+     if (r->mapi) {
++        rkmpp_drain_before_reset(avctx);
+         r->mapi->reset(r->mctx);
+         mpp_destroy(r->mctx);
+         r->mctx = NULL;
+@@ -997,6 +1000,36 @@
+ 
+     mpp_packet_deinit(&mpp_pkt);
+     return 0;
++}
++
++/* Return any decoded-but-unretrieved frames to MPP's slot pool before
++ * reset/close. clear_slots_impl() in librockchip_mpp asserts and aborts
++ * if a slot still has has_frame/on_used set when the context is torn
++ * down (seen as mpp_buf_slot_get_prop:1302 abort on AV1 stop/seek).
++ * No EOS is submitted here: rkmpp_send_eos() busy-loops on a full input
++ * queue, which is unsafe from close/flush. We only pull frames MPP has
++ * already decoded and is holding; a non-blocking get returns EAGAIN
++ * immediately when nothing is pending. */
++static av_cold void rkmpp_drain_before_reset(AVCodecContext *avctx)
++{
++    RKMPPDecContext *r = avctx->priv_data;
++    MppFrame mpp_frame = NULL;
++    int timeout = MPP_TIMEOUT_NON_BLOCK;
++    int ret;
++
++    if (!r->mapi || !r->mctx)
++        return;
++
++    r->mapi->control(r->mctx, MPP_SET_OUTPUT_TIMEOUT, (MppParam)&timeout);
++
++    for (int i = 0; i < 512; i++) {
++        mpp_frame = NULL;
++        ret = r->mapi->decode_get_frame(r->mctx, &mpp_frame);
++        if (ret != MPP_OK || !mpp_frame)
++            break;
++        /* deinit() returns the frame's slot to MPP's pool */
++        mpp_frame_deinit(&mpp_frame);
++    }
+ }
+ 
+ static int rkmpp_mjpeg_put_packet(AVCodecContext *avctx, MppPacket mpp_pkt_with_buf)
+@@ -1223,6 +1256,7 @@
+ 
+     av_log(avctx, AV_LOG_DEBUG, "Decoder flushing\n");
+ 
++    rkmpp_drain_before_reset(avctx);
+     if ((ret = r->mapi->reset(r->mctx)) == MPP_OK) {
+         r->eof = 0;
+         r->draining = 0;

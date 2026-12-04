@@ -282,6 +282,26 @@ if [ "$FLAVOR" = "v4l2requests" ]; then
   for p in "$SRC"/patches/ffmpeg/v4l2requests/"${FF_BRANCH#n}"/*.patch; do
     [ -f "$p" ] && { log "  应用 $(basename "$p")"; patch -p1 < "$p"; }
   done
+else
+  # rkmpp（vendor MPP）线：AV1 停播/换片时 mpp_buf_slot 因未 drain 的输出帧断言 abort。
+  # 补丁在 reset/close 前把 MPP 已解码帧取回并 deinit（归还 slot）。
+  # 回退：SKIP_FFMPEG_PATCH=1 可跳过本段，恢复上游原样。
+  if [ "${SKIP_FFMPEG_PATCH:-0}" = "1" ]; then
+    log "  [SKIP] SKIP_FFMPEG_PATCH=1，跳过 rkmpp ffmpeg 补丁"
+  else
+    for p in "$SRC"/patches/ffmpeg/rkmpp/"${FF_BRANCH}"/*.patch; do
+      [ -f "$p" ] || continue
+      # 幂等：源码树复用时补丁可能已打过，先探测反向可应用性再决定是否跳过。
+      if git apply --reverse --check "$p" >/dev/null 2>&1; then
+        log "  [已应用] $(basename "$p")，跳过"
+      elif git apply --check "$p" >/dev/null 2>&1; then
+        log "  应用 ffmpeg rkmpp 补丁 $(basename "$p")"
+        git apply "$p" || die "应用 $(basename "$p") 失败"
+      else
+        die "$(basename "$p") 既不能正向也不能反向应用，源码树状态异常（请清理 $WORK/ffmpeg 后重建）"
+      fi
+    done
+  fi
 fi
 ./configure --prefix="$PREFIX" --enable-shared --disable-static --enable-rpath "${FF_CONFIG[@]}" \
   || die "ffmpeg configure 失败"
